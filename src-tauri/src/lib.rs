@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Romly
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -38,10 +38,16 @@ const METER_SESSION: &str = "session";
 const METER_WEEK_ALL: &str = "week_all";
 const METER_WEEK_FABLE: &str = "week_fable";
 
-// /usage のメーター行を照合する正規表現。行頭が "Current" の行だけを対象に、ラベル・消費%・任意のリセット時刻文字列を取り出す。中点はU+00B7。末尾の分析ブロックにも%を含む行はあるが、"Current ...:" の形を取らないためここには掛からない。
+// /usage のメーター行を照合する正規表現。
+// 行頭が "Current" の行だけを対象に、ラベル・消費%・任意のリセット時刻文字列を取り出す。
+// "% used" の後には中点(U+00B7)で区切られた項目が並ぶ。"resets" で始まる項目だけを取り出し、それより前の項目("56m of 5h"・"day 5 of 7" 等)は種類を問わず読み飛ばす。
+// 末尾の分析ブロックにも%を含む行はあるが、"Current ...:" の形を取らないためここには掛からない。
 static RE_METER_LINE: LazyLock<Regex> = LazyLock::new(|| {
-	Regex::new(r"^Current\s+([^:]+):\s*(\d+)% used(?:\s*·\s*resets\s*(.+))?$").unwrap()
+	Regex::new(r"^Current\s+([^:]+):\s*(\d+)% used(?:\s*·[^·]*)*?(?:\s*·\s*resets\s*(.+))?$").unwrap()
 });
+
+// メーター行の書き出し。この書き出しを持つのに RE_METER_LINE で読み取れない行は、/usage の書式が変わった兆候として扱う。
+const METER_LINE_PREFIX: &str = "Current ";
 
 // 1つの利用枠メーター。resets は省略される場合があるため Option とする。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -240,29 +246,57 @@ fn meter_key(label: &str) -> String {
 
 
 
-// /usage の整形テキストから利用枠メーターを抽出する。各行を RE_METER_LINE で照合し、ラベル由来のキーで meters と labels へ集める。応答に無い枠は単に現れないだけなので、枠が増減してもここは変わらない。
+// /usage の1行をメーターとして読み取り、キー・応答上のラベル・メーターの組を返す。メーター行でない行と、キーや消費%を取り出せない行では None を返す。
+fn parse_meter_line(line: &str) -> Option<(String, String, Meter)> {
+	let caps = RE_METER_LINE.captures(line.trim())?;
+	let label = caps.get(1).map(|m| m.as_str().trim()).unwrap_or("");
+	let key = meter_key(label);
+	if key.is_empty() {
+		return None;
+	}
+	let used_pct = caps.get(2)?.as_str().parse().ok()?;
+	let resets = caps.get(3).map(|m| m.as_str().trim().to_string());
+	Some((key, label.to_string(), Meter { used_pct, resets }))
+}
+
+
+
+
+
+
+
+
+
+
+// /usage の整形テキストから利用枠メーターを抽出する。各行を parse_meter_line で読み取り、ラベル由来のキーで meters と labels へ集める。応答に無い枠は単に現れないだけなので、枠が増減してもここは変わらない。
 fn parse_usage(text: &str) -> Usage {
 	let mut meters = BTreeMap::new();
 	let mut labels = BTreeMap::new();
 	for line in text.lines() {
-		let caps = match RE_METER_LINE.captures(line.trim()) {
-			Some(c) => c,
-			None => continue,
-		};
-		let label = caps.get(1).map(|m| m.as_str().trim()).unwrap_or("");
-		let key = meter_key(label);
-		if key.is_empty() {
-			continue;
+		if let Some((key, label, meter)) = parse_meter_line(line) {
+			labels.insert(key.clone(), label);
+			meters.insert(key, meter);
 		}
-		let used_pct = match caps.get(2).and_then(|m| m.as_str().parse().ok()) {
-			Some(v) => v,
-			None => continue,
-		};
-		let resets = caps.get(3).map(|m| m.as_str().trim().to_string());
-		labels.insert(key.clone(), label.to_string());
-		meters.insert(key, Meter { used_pct, resets });
 	}
 	Usage { meters, labels, raw: text.to_string() }
+}
+
+
+
+
+
+
+
+
+
+
+// /usage の整形テキストから、メーター行の書き出しを持つのにメーターとして読み取れなかった行を返す。
+fn unparsed_meter_lines(text: &str) -> Vec<String> {
+	text.lines()
+		.map(str::trim)
+		.filter(|line| line.starts_with(METER_LINE_PREFIX) && parse_meter_line(line).is_none())
+		.map(str::to_string)
+		.collect()
 }
 
 
@@ -500,6 +534,32 @@ fn log_error(app: &tauri::AppHandle, message: &str) {
 
 
 
+// 読み取れなかったメーター行のうち、エラーログへ記録済みのもの。行の ':' より前の部分を控える。
+// 消費%が変わるたびに同じ枠の行を記録し直さないよう、枠ごとに起動中1度だけ記録するために使う。
+static LOGGED_UNPARSED_LINES: LazyLock<Mutex<BTreeSet<String>>> = LazyLock::new(|| Mutex::new(BTreeSet::new()));
+
+
+
+// 取得した応答の中に、メーター行の書き出しを持つのに読み取れなかった行があればエラーログへ記録する。
+// 読み取れた枠が1つでもあると取得は成功として扱われるため、/usage の書式が変わって一部の枠だけが欠けた場合はここでしか気付けない。
+fn log_unparsed_meter_lines(app: &tauri::AppHandle, usage: &Usage) {
+	for line in unparsed_meter_lines(&usage.raw) {
+		let head = line.split(':').next().unwrap_or("").to_string();
+		if LOGGED_UNPARSED_LINES.lock().unwrap().insert(head) {
+			log_error(app, &format!("利用枠の行を読み取れませんでした: {}", excerpt(&line)));
+		}
+	}
+}
+
+
+
+
+
+
+
+
+
+
 // 設定ファイルを読む。ファイルが無い・壊れている場合は既定値を返し、初回起動でも破綻しないようにする。
 fn read_settings(app: &tauri::AppHandle) -> Settings {
 	let path = match settings_path(app) {
@@ -596,6 +656,7 @@ fn start_poller(app: tauri::AppHandle) {
 	std::thread::spawn(move || loop {
 		match fetch_usage() {
 			Ok(usage) => {
+				log_unparsed_meter_lines(&app, &usage);
 				if let Err(e) = append_sample(&app, &usage) {
 					log_error(&app, &format!("履歴の追記に失敗しました: {}", e));
 				}
@@ -630,6 +691,7 @@ fn get_usage(app: tauri::AppHandle) -> Result<Usage, String> {
 			return Err(e);
 		}
 	};
+	log_unparsed_meter_lines(&app, &usage);
 	update_tray_icon(&app, &usage);
 	update_window_icon(&app, &usage);
 	Ok(usage)
@@ -2777,6 +2839,41 @@ mod tests {
 		let ws = u.meters.get("week_sonnet").expect("week_sonnet メーターが取れること");
 		assert_eq!(ws.used_pct, 0);
 		assert_eq!(ws.resets, None);
+	}
+
+
+
+
+	// "% used" と resets の間に経過を表す項目("56m of 5h"・"day 5 of 7")が入った行から、消費%とリセット時刻を読み取れること。経過の項目だけで resets の無い行も読み取れること。
+	#[test]
+	fn parses_meters_with_extra_segments() {
+		let text = "Current session: 16% used · 56m of 5h · resets Dec 16, 11:40pm (Asia/Tokyo)\nCurrent week (all models): 39% used · day 5 of 7 · resets Dec 19, 7pm (Asia/Tokyo)\nCurrent week (Fable): 57% used · resets Dec 19, 7pm (Asia/Tokyo)\nCurrent month: 5% used · day 3 of 30\n";
+		let u = parse_usage(text);
+		assert_eq!(u.meters.len(), 4);
+
+		let s = u.meters.get("session").expect("session メーターが取れること");
+		assert_eq!(s.used_pct, 16);
+		assert_eq!(s.resets.as_deref(), Some("Dec 16, 11:40pm (Asia/Tokyo)"));
+
+		let w = u.meters.get("week_all").expect("week_all メーターが取れること");
+		assert_eq!(w.used_pct, 39);
+		assert_eq!(w.resets.as_deref(), Some("Dec 19, 7pm (Asia/Tokyo)"));
+
+		let m = u.meters.get("month").expect("month メーターが取れること");
+		assert_eq!(m.used_pct, 5);
+		assert_eq!(m.resets, None);
+
+		assert!(unparsed_meter_lines(text).is_empty());
+	}
+
+
+
+
+	// メーター行の書き出しを持つのに読み取れない行だけが、読み取れなかった行として返ること。メーター行でない行は対象にならない。
+	#[test]
+	fn reports_unparsed_meter_lines() {
+		let lines = unparsed_meter_lines("You are currently using your subscription\nCurrent session: 16% used\n  Current week (all models): 39 percent used\nLast 24h · 929 requests\n");
+		assert_eq!(lines, vec!["Current week (all models): 39 percent used".to_string()]);
 	}
 
 

@@ -2,6 +2,13 @@
 
 > 🌐 **[日本語 →](CHANGELOG.ja.md)**
 
+## [1.5.2] - 2026-12-16
+
+- Fixed a bug where the session and weekly (all models) limits were no longer shown or recorded after the output format of Claude Code's `/usage` changed.
+- Usage limit lines in the `/usage` output that cannot be read are now recorded in the error log.
+
+
+
 ## [1.5.1] - 2026-11-12
 
 - Fixed copying, saving, and sharing chart images (added in 1.5.0) always failing with an error.
