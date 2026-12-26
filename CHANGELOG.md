@@ -2,6 +2,12 @@
 
 > 🌐 **[日本語 →](CHANGELOG.ja.md)**
 
+## [1.5.3] - 2026-12-26
+
+- Fixed a bug where the chart and the time remaining until reset were no longer shown for weekly limits whose reset falls in the next year.
+
+
+
 ## [1.5.2] - 2026-12-16
 
 - Fixed a bug where the session and weekly (all models) limits were no longer shown or recorded after the output format of Claude Code's `/usage` changed.

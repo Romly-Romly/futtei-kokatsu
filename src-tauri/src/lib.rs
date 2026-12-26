@@ -1951,7 +1951,7 @@ fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia
 
 // リセット時刻文字列から壁時計成分を取り出す正規表現。日と時刻の区切りはカンマと " at " の双方を受け、分は省略されうる。タイムゾーン表記は表示ローカルと同じとみなして照合対象にしない。
 static RE_RESET: LazyLock<Regex> = LazyLock::new(|| {
-	Regex::new(r"(?i)([A-Za-z]{3})\s+(\d{1,2})(?:,|\s+at)\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)").unwrap()
+	Regex::new(r"(?i)([A-Za-z]{3})\s+(\d{1,2})(?:,\s*(\d{4}))?(?:,|\s+at)\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)").unwrap()
 });
 
 
@@ -1972,17 +1972,24 @@ fn month_index(name: &str) -> Option<u32> {
 
 
 
-// リセット時刻文字列から (月(1〜12), 日, 時(0〜23), 分) の壁時計成分を取り出す。"Jun 23, 4:10am ..." や "Jul 2 at 5:29am ..." の双方に対応し、分は省略されうる。範囲外の値は None として弾く。
-fn parse_reset_components(reset: &str) -> Option<(u32, u32, u32, u32)> {
+// リセット時刻文字列から (年, 月(1〜12), 日, 時(0〜23), 分) の壁時計成分を取り出す。
+// "Jun 23, 4:10am ..." や "Jul 2 at 5:29am ..." の双方に対応し、分は省略されうる。
+// 年は "Jan 2, 2027, 7pm ..." のように日の後ろに書かれている場合だけ Some になる。
+// 範囲外の値は None として弾く。
+fn parse_reset_components(reset: &str) -> Option<(Option<i32>, u32, u32, u32, u32)> {
 	let caps = RE_RESET.captures(reset)?;
 	let month = month_index(caps.get(1)?.as_str())?;
 	let day: u32 = caps.get(2)?.as_str().parse().ok()?;
-	let mut hour: u32 = caps.get(3)?.as_str().parse().ok()?;
-	let min: u32 = match caps.get(4) {
+	let year: Option<i32> = match caps.get(3) {
+		Some(y) => Some(y.as_str().parse().ok()?),
+		None => None,
+	};
+	let mut hour: u32 = caps.get(4)?.as_str().parse().ok()?;
+	let min: u32 = match caps.get(5) {
 		Some(m) => m.as_str().parse().ok()?,
 		None => 0,
 	};
-	let ap = caps.get(5)?.as_str().to_ascii_lowercase();
+	let ap = caps.get(6)?.as_str().to_ascii_lowercase();
 	if ap == "pm" && hour != 12 {
 		hour += 12;
 	}
@@ -1992,16 +1999,20 @@ fn parse_reset_components(reset: &str) -> Option<(u32, u32, u32, u32)> {
 	if day == 0 || day > 31 || hour > 23 || min > 59 {
 		return None;
 	}
-	Some((month, day, hour, min))
+	Some((year, month, day, hour, min))
 }
 
 
 
-// リセット時刻文字列を Unix ミリ秒へ解釈する。壁時計成分を現在の年の現地時間として組み立て、24時間以上過去へ落ちる場合は年境界とみなして翌年で組み直す。now_ms は現在時刻(Unixミリ秒)で、年の決定と過去判定の基準に使う。壁時計から現地の絶対時刻を得るには現地タイムゾーンの解決が要るため chrono の Local を通す。
+// リセット時刻文字列を Unix ミリ秒へ解釈する。
+// 文字列に年があれば、壁時計成分をその年の現地時間として組み立てる。
+// 年が無ければ現在の年で組み立て、24時間以上過去へ落ちる場合は年境界とみなして翌年で組み直す。
+// now_ms は現在時刻(Unixミリ秒)で、年が無い場合の年の決定と過去判定の基準に使う。
+// 壁時計から現地の絶対時刻を得るには現地タイムゾーンの解決が要るため chrono の Local を通す。
 fn parse_reset_ms(reset: &str, now_ms: i64) -> Option<i64> {
 	use chrono::{Datelike, Local, TimeZone};
 
-	let (month, day, hour, min) = parse_reset_components(reset)?;
+	let (year, month, day, hour, min) = parse_reset_components(reset)?;
 	let now = Local.timestamp_millis_opt(now_ms).single()?;
 	let build = |year: i32| -> Option<i64> {
 		Local
@@ -2009,6 +2020,9 @@ fn parse_reset_ms(reset: &str, now_ms: i64) -> Option<i64> {
 			.earliest()
 			.map(|dt| dt.timestamp_millis())
 	};
+	if let Some(year) = year {
+		return build(year);
+	}
 	let when = build(now.year())?;
 	if when < now_ms - 24 * 3600 * 1000 {
 		return build(now.year() + 1);
@@ -2929,16 +2943,19 @@ mod tests {
 
 
 
-	// リセット文字列の壁時計成分を、カンマ区切り・" at " 区切り・分なし・12時制の境目まで取り出せること。
+	// リセット文字列の壁時計成分を、カンマ区切り・" at " 区切り・分なし・12時制の境目・年付きまで取り出せること。
 	#[test]
 	fn parses_reset_components() {
-		assert_eq!(parse_reset_components("Jun 23, 4:10am (Asia/Tokyo)"), Some((6, 23, 4, 10)));
-		assert_eq!(parse_reset_components("Jul 2 at 5:29am (Asia/Tokyo)"), Some((7, 2, 5, 29)));
+		assert_eq!(parse_reset_components("Jun 23, 4:10am (Asia/Tokyo)"), Some((None, 6, 23, 4, 10)));
+		assert_eq!(parse_reset_components("Jul 2 at 5:29am (Asia/Tokyo)"), Some((None, 7, 2, 5, 29)));
 		// 分なしの午後表記。7pm は19時。
-		assert_eq!(parse_reset_components("Jun 27, 7pm (Asia/Tokyo)"), Some((6, 27, 19, 0)));
+		assert_eq!(parse_reset_components("Jun 27, 7pm (Asia/Tokyo)"), Some((None, 6, 27, 19, 0)));
 		// 12am は0時、12pm は12時。
-		assert_eq!(parse_reset_components("Dec 31, 12:00am"), Some((12, 31, 0, 0)));
-		assert_eq!(parse_reset_components("Jan 1, 12:30pm"), Some((1, 1, 12, 30)));
+		assert_eq!(parse_reset_components("Dec 31, 12:00am"), Some((None, 12, 31, 0, 0)));
+		assert_eq!(parse_reset_components("Jan 1, 12:30pm"), Some((None, 1, 1, 12, 30)));
+		// 日の後ろに年が付く表記。
+		assert_eq!(parse_reset_components("Jan 2, 2027, 7pm (Asia/Tokyo)"), Some((Some(2027), 1, 2, 19, 0)));
+		assert_eq!(parse_reset_components("Jan 2, 2027 at 7:05pm (Asia/Tokyo)"), Some((Some(2027), 1, 2, 19, 5)));
 		// 利用枠以外の文字列は成分を持たない。
 		assert_eq!(parse_reset_components("no reset here"), None);
 	}

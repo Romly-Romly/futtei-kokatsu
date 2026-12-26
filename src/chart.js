@@ -172,9 +172,12 @@ function getView(id) {
 
 
 
-// "Jun 23, 4:10am (Asia/Tokyo)" や "Jul 2 at 5:29am (Asia/Tokyo)" 形式のリセット文字列を絶対時刻へ変換する。日と時刻の区切りはカンマと " at " のどちらも受ける。タイムゾーン表記は表示ローカルと同じため無視する。
+// "Jun 23, 4:10am (Asia/Tokyo)" や "Jul 2 at 5:29am (Asia/Tokyo)" 形式のリセット文字列を絶対時刻へ変換する。
+// 日と時刻の区切りはカンマと " at " のどちらも受ける。
+// "Jan 2, 2027, 7pm (Asia/Tokyo)" のように日の後ろに年がある場合はその年を使い、無い場合は now の年を基準に決める。
+// タイムゾーン表記は表示ローカルと同じため無視する。
 export function parseResetTime(resetStr, now) {
-	const m = resetStr && resetStr.match(/([A-Za-z]{3})\s+(\d{1,2})(?:,|\s+at)\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)/i);
+	const m = resetStr && resetStr.match(/([A-Za-z]{3})\s+(\d{1,2})(?:,\s*(\d{4}))?(?:,|\s+at)\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)/i);
 	if (!m) {
 		return null;
 	}
@@ -183,14 +186,17 @@ export function parseResetTime(resetStr, now) {
 	if (month === undefined) {
 		return null;
 	}
-	let hour = parseInt(m[3], 10);
-	const min = m[4] ? parseInt(m[4], 10) : 0;
-	const ap = m[5].toLowerCase();
+	let hour = parseInt(m[4], 10);
+	const min = m[5] ? parseInt(m[5], 10) : 0;
+	const ap = m[6].toLowerCase();
 	if (ap === "pm" && hour !== 12) {
 		hour += 12;
 	}
 	if (ap === "am" && hour === 12) {
 		hour = 0;
+	}
+	if (m[3]) {
+		return new Date(parseInt(m[3], 10), month, parseInt(m[2], 10), hour, min, 0, 0);
 	}
 	let when = new Date(now.getFullYear(), month, parseInt(m[2], 10), hour, min, 0, 0);
 	// リセットは未来のはず。大きく過去になったら年境界とみなして翌年へ送る。
@@ -215,7 +221,9 @@ const RESET_MERGE_MS = 3600 * 1000;
 // collectResets の結果を、履歴の配列ごとに利用枠キーで引く。履歴は取得のたびに新しい配列へ差し替わるため、同じ配列のうちは集め直さない。
 const RESET_CACHE = new WeakMap();
 
-// 履歴に記録された key の利用枠のリセット時刻(ミリ秒)を古い順に返す。RESET_MERGE_MS 以内の時刻は1つにまとめ、遅い方を採る。リセット文字列は年を持たないため、各サンプルの時刻を基準に解釈する。
+// 履歴に記録された key の利用枠のリセット時刻(ミリ秒)を古い順に返す。
+// RESET_MERGE_MS 以内の時刻は1つにまとめ、遅い方を採る。
+// リセット文字列は年を持たないことがあるため、各サンプルの時刻を基準に解釈する。
 function collectResets(history, key) {
 	const all = new Set();
 	for (const s of history) {
